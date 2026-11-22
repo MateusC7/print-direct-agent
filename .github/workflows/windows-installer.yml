@@ -1,0 +1,132 @@
+name: Windows installer
+
+# Compila la app, genera el instalador Inno Setup y (si SignPath esta configurado) lo firma.
+# Se ejecuta a mano (Actions > Windows installer > Run workflow) o al subir un tag v*.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Subir el instalador al release 2.0 de MateusC7/aplicacionsrestaurante"
+        type: boolean
+        default: false
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Binarios de terceros (no estan en el repo)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force assets/mkcert, assets/apps | Out-Null
+          Invoke-WebRequest "https://github.com/FiloSottile/mkcert/releases/download/v1.4.4/mkcert-v1.4.4-windows-amd64.exe" -OutFile assets/mkcert/mkcert.exe
+          # PDFtoPrinter.exe: URL en la variable de repo PDFTOPRINTER_URL (Settings > Variables)
+          if ("${{ vars.PDFTOPRINTER_URL }}") {
+            Invoke-WebRequest "${{ vars.PDFTOPRINTER_URL }}" -OutFile assets/apps/PDFtoPrinter.exe
+          } else {
+            Write-Warning "PDFTOPRINTER_URL no definida: el instalador saldra sin PDFtoPrinter.exe"
+          }
+          Invoke-WebRequest "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile installer/VC_redist.x64.exe
+
+      - name: Compilar Windows (release)
+        run: |
+          flutter pub get
+          flutter build windows --release
+
+      # ---- Paso 1: firmar el .exe y las DLL propias (solo si SignPath esta configurado) ----
+      - name: Preparar binarios para firmar
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force unsigned-app | Out-Null
+          Copy-Item build/windows/x64/runner/Release/print_app.exe unsigned-app/
+          Get-ChildItem build/windows/x64/runner/Release -Filter *plugin.dll | Copy-Item -Destination unsigned-app/
+
+      - name: Subir binarios sin firmar
+        id: up-app
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-app
+          path: unsigned-app/*
+
+      - name: Firmar app con SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: app
+          github-artifact-id: ${{ steps.up-app.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-app
+
+      - name: Reemplazar por binarios firmados
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        shell: pwsh
+        run: Copy-Item signed-app/* build/windows/x64/runner/Release/ -Force
+
+      # ---- Paso 2: instalador ----
+      - name: Generar instalador (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          $version = (Select-String -Path pubspec.yaml -Pattern '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)').Matches[0].Groups[1].Value
+          & $iscc "/DMyAppVersion=$version" installer\windows_installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC fallo" }
+
+      # ---- Paso 3: firmar el instalador ----
+      - name: Subir instalador sin firmar
+        id: up-setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer
+          path: build/installer/*.exe
+
+      - name: Firmar instalador con SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.up-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installer
+
+      - name: Dejar el instalador final
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $src = if (Test-Path signed-installer) { "signed-installer" } else { "build/installer" }
+          Get-ChildItem $src -Filter *.exe | Select-Object -First 1 |
+            Copy-Item -Destination "dist/Installer.Software.Restaurante.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Installer.Software.Restaurante
+          path: dist/Installer.Software.Restaurante.exe
+
+      # ---- Publicar en el release 2.0 (mismo nombre: el enlace del modulo Odoo no cambia) ----
+      - name: Subir al release 2.0 (reemplaza el archivo)
+        if: ${{ github.event.inputs.publish == 'true' || startsWith(github.ref, 'refs/tags/v') }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.APP_RELEASE_TOKEN }}
+        run: gh release upload 2.0 dist/Installer.Software.Restaurante.exe --clobber --repo MateusC7/aplicacionsrestaurante

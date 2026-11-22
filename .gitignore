@@ -55,4 +55,8 @@ key.properties
 *.jks
 *.keystore
 dist_linux/
-installer/
+# installer/ (ahora versionado: script Inno Setup)
+
+# Instalador generado y descargas de CI
+build/
+installer/VC_redist*.exe
